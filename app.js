@@ -4734,3 +4734,29 @@ async function resumeDeferred(rowNumber){
   if(!confirm('Вернуть заявку в работу сейчас?'))return;
   try{const r=await apiCallPromise('resumeDeferred',{rowNumber});showStatus(r.message);loadData();}catch(e){showStatus('Ошибка: '+e.message,true);}
 }
+
+async function pasteRequestPhone() {
+  const hint = document.getElementById('phonePasteHint');
+  const tell = message => { if (hint) hint.textContent = message; };
+  const field = document.getElementById('phone');
+  if (!field) return;
+  let raw;
+  try {
+    raw = await navigator.clipboard.readText();
+  } catch (e) {
+    field.focus();
+    tell('Нет доступа к буферу. Удерживайте поле телефона и выберите «Вставить».');
+    return;
+  }
+  const value = String(raw || '').trim();
+  const digits = value.replace(/\D/g, '');
+  if (!/^\+?[\d\s().\-]+$/.test(value) || !/^(?:[78]\d{10}|\d{10})$/.test(digits)) {
+    tell('В буфере нет одного корректного номера телефона.');
+    return;
+  }
+  const number = '+7' + digits.slice(-10);
+  if (field.value.trim() && field.value.trim() !== number && !confirm('Заменить введённый телефон на ' + number + '?')) return;
+  field.value = number;
+  field.dispatchEvent(new Event('input', {bubbles:true}));
+  tell('Номер вставлен: ' + number);
+}
