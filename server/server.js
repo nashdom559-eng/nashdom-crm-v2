@@ -21,7 +21,7 @@ app.use(express.json({ limit: '20mb' }));
 app.use(express.urlencoded({ extended: true, limit: '20mb' }));
 app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '1h' }));
 
-const S = { ACCEPTED:'Принято', WAITING:'Ожидает', DONE:'Выполнено', RESIDENT_NEW:'Новая от жителя', REJECTED:'Отклонено', ARCHIVED:'Архив', DELETED:'Удалено' };
+const S = { ACCEPTED:'Принято', WAITING:'Ожидает', DEFERRED:'Отложена', DONE:'Выполнено', RESIDENT_NEW:'Новая от жителя', REJECTED:'Отклонено', ARCHIVED:'Архив', DELETED:'Удалено' };
 const RESIDENT_HOUSES = { f2:'Фонтанная 2', f5:'Фонтанная 5', f8:'Фонтанная 8', karp81:'Карпинского 81', kron31:'Кронштадская 31', kam5:'Каменского 5', shk127:'Шоссе Космонавтов 127', rev38:'Революции 38', rev42:'Революции 42', rev50:'Революции 50', rev52:'Революции 52', ek98:'Екатерининская 98' };
 
 function normalizePhone(phone=''){ let d=String(phone).replace(/\D/g,''); if(d.length===11&&d.startsWith('8'))d='7'+d.slice(1); else if(d.length===10)d='7'+d; return d; }
@@ -41,7 +41,7 @@ async function addTimeline(c,requestId,stage,comment='',operationId='',executor=
 async function findRequest(p,c=pool){ if(p.requestId||p.id) return (await c.query('SELECT * FROM requests WHERE id=$1',[String(p.requestId||p.id)])).rows[0]; if(p.rowNumber) return (await c.query('SELECT * FROM requests WHERE legacy_row_number=$1',[Number(p.rowNumber)])).rows[0]; return null; }
 async function timelineMap(){ const {rows}=await pool.query('SELECT * FROM timeline ORDER BY created_at'); const m={}; for(const r of rows){ (m[r.request_id]??=[]).push({id:r.id,operationId:r.operation_id,date:fmt(r.created_at),rawDate:raw(r.created_at),stage:r.stage,comment:r.comment,executor:r.executor}); } return m; }
 function mapReq(r,m){ return {rowNumber:Number(r.legacy_row_number||0),id:r.id,date:fmt(r.created_at),rawDate:raw(r.created_at),house:r.house,flat:r.flat,name:r.name,phone:r.phone,category:r.category,description:r.description,priority:r.priority,status:r.status,executor:r.executor,planDate:fmt(r.plan_date),rawPlanDate:raw(r.plan_date),doneDate:fmt(r.done_date),rawDoneDate:raw(r.done_date),control:r.control,comment:r.comment,calendarEventId:r.calendar_event_id,source:r.source,photosBefore:r.photos_before||[],photosAfter:r.photos_after||[],isEmergency:r.category==='Аварийная',emergencyTimeline:m[r.id]||[]}; }
-async function getAppData(){ const m=await timelineMap(); const [rq,h,c]=await Promise.all([pool.query('SELECT * FROM requests ORDER BY created_at DESC'),pool.query('SELECT * FROM houses ORDER BY id'),pool.query('SELECT * FROM contacts ORDER BY id')]); const all=rq.rows.map(r=>mapReq(r,m)); const profiles={}; for(const x of h.rows)profiles[x.name]={entrances:x.entrances,itp:x.itp,extras:x.extras||[]}; return {version:'3.0.0',houses:h.rows.map(x=>x.name),houseProfiles:profiles,contacts:c.rows.map(x=>({house:x.house,flat:x.flat,name:x.name,phone:x.phone,role:x.role,note:x.note})),acceptedRequests:all.filter(x=>![S.DONE,S.RESIDENT_NEW,S.REJECTED,S.ARCHIVED,S.DELETED].includes(x.status)),residentRequests:all.filter(x=>x.status===S.RESIDENT_NEW),allRequests:all}; }
+async function getAppData(){ const due=await pool.query("UPDATE requests SET status=$1 WHERE status=$2 AND plan_date <= now() RETURNING id",[S.ACCEPTED,S.DEFERRED]); const m=await timelineMap(); const [rq,h,c]=await Promise.all([pool.query('SELECT * FROM requests ORDER BY created_at DESC'),pool.query('SELECT * FROM houses ORDER BY id'),pool.query('SELECT * FROM contacts ORDER BY id')]); const all=rq.rows.map(r=>mapReq(r,m)); const profiles={}; for(const x of h.rows)profiles[x.name]={entrances:x.entrances,itp:x.itp,extras:x.extras||[]}; return {version:'3.0.0',reactivatedDeferred:due.rows.map(x=>x.id),houses:h.rows.map(x=>x.name),houseProfiles:profiles,contacts:c.rows.map(x=>({house:x.house,flat:x.flat,name:x.name,phone:x.phone,role:x.role,note:x.note})),acceptedRequests:all.filter(x=>![S.DONE,S.RESIDENT_NEW,S.REJECTED,S.ARCHIVED,S.DELETED,S.DEFERRED].includes(x.status)),residentRequests:all.filter(x=>x.status===S.RESIDENT_NEW),allRequests:all}; }
 
 function base64Url(value){ return Buffer.from(value).toString('base64url'); }
 async function getServiceAccountAccessToken(scope,cache){
@@ -148,6 +148,21 @@ async function action(name,p){
  if(name==='deleteEmergencyEvent'){ const id=String(p.eventId||'').trim(); if(!id)throw new Error('Не указана запись для удаления'); const x=await pool.query('DELETE FROM timeline WHERE id=$1',[id]); if(!x.rowCount)throw new Error('Запись хронологии не найдена'); return {ok:true,message:'Запись хронологии удалена'}; }
  const r=await findRequest(p); if(!r)throw new Error('Заявка не найдена');
  if(name==='closeRequest'){ await safeDeleteCalendarEvent(r.calendar_event_id); await pool.query("UPDATE requests SET status=$1,done_date=now(),comment=$2,calendar_event_id='' WHERE id=$3",[S.DONE,p.comment||'',r.id]); return {ok:true,message:'Заявка выполнена'}; }
+ if(name==='deferRequest'){
+  const date=String(p.date||'');
+  const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Yekaterinburg'}).format(new Date());
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||date<today||!Number.isFinite(Date.parse(date))||new Date(date).toISOString().slice(0,10)!==date)throw new Error('Некорректная дата');
+  if(![S.ACCEPTED,S.WAITING,S.DEFERRED].includes(r.status)||r.category==='Аварийная')throw new Error('Эту заявку нельзя отложить');
+  await pool.query('UPDATE requests SET status=$1,plan_date=$2 WHERE id=$3',[S.DEFERRED,date+'T00:00:00+05:00',r.id]);
+  await addTimeline(pool,r.id,'WORK_LOG','Заявка отложена до '+date);
+  return {ok:true,message:'Заявка отложена до '+date};
+ }
+ if(name==='resumeDeferred'){
+  if(r.status!==S.DEFERRED)throw new Error('Заявка не отложена');
+  await pool.query('UPDATE requests SET status=$1,plan_date=NULL WHERE id=$2',[S.ACCEPTED,r.id]);
+  await addTimeline(pool,r.id,'WORK_LOG','Заявка возвращена в работу');
+  return {ok:true,message:'Заявка возвращена в работу'};
+ }
  if(name==='holdRequest'){
   const parts=[]; if(p.comment)parts.push('Причина: '+p.comment); if(p.action)parts.push('Следующее действие: '+p.action); const comment=parts.join('\n'); let eventId=String(r.calendar_event_id||'');
   if(p.reminder){ try{eventId=await createOrUpdateCalendarEvent(eventId,r.id,S.WAITING,{house:r.house,flat:r.flat,name:r.name,phone:r.phone,description:r.description,comment},p.reminder);}catch(e){console.error('Calendar hold error:',e.message||e);} } else {await safeDeleteCalendarEvent(eventId); eventId='';}
