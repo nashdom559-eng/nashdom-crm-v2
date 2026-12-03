@@ -110,7 +110,7 @@
           <label id="contactNameLabel">4. ФИО / как обращаться</label>
           <input id="name" type="text" placeholder="Например: Иванов Сергей">
           <label id="contactPhoneLabel">5. Телефон</label>
-          <input id="phone" type="tel" placeholder="Например: 89123456789">
+          <input id="phone" type="tel" autocomplete="off" placeholder="Например: 89123456789">
           <div id="commonContactHint" class="field-hint" hidden>Для общедомовой заявки можно указать жителя, председателя или другого человека, который сообщил о проблеме.</div>
         </div>
         <label id="planDateLabel">6. Плановый визит</label><input id="planDate" type="datetime-local">
@@ -133,6 +133,7 @@
         <div class="journal-filters">
           <button class="active" data-filter="all" onclick="setJournalFilter('all')">Все</button>
           <button data-filter="active" onclick="setJournalFilter('active')">Активные</button>
+          <button data-filter="deferred" onclick="setJournalFilter('deferred')">Отложенные</button>
           <button data-filter="waiting" onclick="setJournalFilter('waiting')">Ожидают</button>
           <button data-filter="done" onclick="setJournalFilter('done')">Выполненные</button>
           <button data-filter="archive" onclick="setJournalFilter('archive')">Архив</button>
@@ -497,7 +498,8 @@
     <button type="button" id="photoLightboxNext" class="photo-lightbox-nav photo-lightbox-next" onclick="showNextPhoto(event)" aria-label="Следующее фото">›</button>
   </div>
 
-  <script src="./app.js?v=2.0.21"></script>
+  <div id="deferModal" class="modal"><div class="modal-content"><h3>Отложить заявку до даты</h3><input id="deferDate" type="date"><button id="deferConfirm" onclick="confirmDefer()">Отложить</button><button onclick="closeDeferModal()">Отмена</button></div></div>
+  <script src="./app.js?v=2.0.22"></script>
   <script>
     // Firebase загружаем только после показа интерфейса: его внешние модули
     // больше не задерживают DOMContentLoaded и холодный запуск CRM.
