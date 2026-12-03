@@ -418,6 +418,8 @@ function fillLocationSelect(selectId, house) {
 }
 
 function handleHouseChange() {
+  window.currentContactMatches = [];
+  hideBox(document.getElementById('contactSuggestions'));
   toggleOtherAddressField();
   const house = getSelectedHouseValue();
   fillLocationSelect('commonLocation', house);
@@ -1583,6 +1585,8 @@ function renderRequestCard(req, showActions) {
 }
 
 function renderManagementActions(req) {
+  if (req.status === 'Отложена') return `<div class="management-actions"><button class="manage-btn" onclick="openDeferModal(${Number(req.rowNumber)}, '${escapeJs(req.rawPlanDate || '')}')">📅 Перенести дату</button><button class="manage-btn" onclick="resumeDeferred(${Number(req.rowNumber)})">↩ Вернуть в работу</button></div>`;
+
   if (req.status === 'Удалено') {
     return `<div class="management-actions">
       <button class="manage-btn reopen-btn" onclick="restoreRequestUi(${Number(req.rowNumber)})">↩ Восстановить</button>
@@ -1612,6 +1616,7 @@ function renderManagementActions(req) {
     <button class="manage-btn dispatch-btn" onclick="openDispatchModal(${Number(req.rowNumber)})">👷 Исполнитель</button>
     <button class="manage-btn share-request-btn" onclick="shareRequest(${Number(req.rowNumber)})">📤 Отправить заявку</button>
     ${apartmentHistoryButton}
+    ${!isDone && !req.isEmergency && ['Принято','Ожидает'].includes(req.status) ? `<button class="manage-btn" onclick="openDeferModal(${Number(req.rowNumber)}, '')">📅 Отложить до…</button>` : ''}
     ${extra}
     ${req.phone ? `<button class="manage-btn contact-save-btn" onclick="saveRequestContact(${Number(req.rowNumber)})">👤 В контакты</button>` : ''}
     <button class="manage-btn archive-btn" onclick="archiveRequestUi(${Number(req.rowNumber)})">📦 Архив</button>
@@ -1647,10 +1652,12 @@ function getFilteredJournalRequests() {
     return all.filter(function(req) {
       return (
         req.status !== 'Выполнено' &&
-        req.status !== 'Ожидает'
+        req.status !== 'Ожидает' && req.status !== 'Отложена'
       );
     });
   }
+
+  if (filter === 'deferred') return all.filter(req => req.status === 'Отложена');
 
   if (filter === 'waiting') {
     return all.filter(function(req) {
@@ -1668,7 +1675,7 @@ function getFilteredJournalRequests() {
   if (filter === 'archive') return all.filter(function(req){ return req.status === 'Архив'; });
   if (filter === 'trash') return all.filter(function(req){ return req.status === 'Удалено'; });
 
-  return all.filter(function(req){ return req.status !== 'Архив' && req.status !== 'Удалено'; });
+  return all.filter(function(req){ return req.status !== 'Архив' && req.status !== 'Удалено' && req.status !== 'Отложена'; });
 }
 
 function runSearch() {
@@ -2310,6 +2317,7 @@ function updateFlatHistory() {
 }
 
 function updateContactSuggestions() {
+  window.currentContactMatches = [];
   const house = getValue('house');
   const flat = getValue('flat');
   const box =
@@ -2336,11 +2344,6 @@ function updateContactSuggestions() {
     return;
   }
 
-  if (matches.length === 1) {
-    fillContact(matches[0]);
-    hideBox(box);
-    return;
-  }
 
   window.currentContactMatches = matches;
 
@@ -2371,7 +2374,9 @@ function selectContact(index) {
 
   if (!contact) return;
 
+  if (contact.phone && getValue('phone') && getValue('phone') !== contact.phone && !confirm('Заменить введённый телефон выбранным контактом?')) return;
   fillContact(contact);
+  saveNewRequestDraftSoon();
 
   hideBox(
     document.getElementById('contactSuggestions')
@@ -4562,6 +4567,7 @@ function trashCurrentRequest() {
 
 /* ===== v1.2.3: автосохранение черновика и очередь без интернета ===== */
 function applyAppData(data) {
+  if (data && data.reactivatedDeferred && data.reactivatedDeferred.length) showStatus('🔔 Возвращено отложенных заявок: '+data.reactivatedDeferred.length);
   CRM.data = data || { houses: [], houseProfiles: {}, contacts: [], acceptedRequests: [], allRequests: [] };
   fillHouseSelect();
   fillEditHouseSelect();
@@ -4707,4 +4713,24 @@ function setupOfflineMode() {
   window.addEventListener('offline', function(){ updateOfflineIndicator(); showStatus('📴 Связь пропала. Черновик и новые заявки сохраняются на телефоне.'); });
   updateOfflineIndicator();
   if (navigator.onLine) setTimeout(processOfflineQueue, 1200);
+}
+
+function openDeferModal(rowNumber, currentDate) {
+  CRM.state.deferRowNumber = rowNumber;
+  setValue('deferDate', String(currentDate || '').slice(0,10));
+  document.getElementById('deferDate').min = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Yekaterinburg'}).format(new Date());
+  document.getElementById('deferModal').classList.add('active');
+}
+function closeDeferModal(){ document.getElementById('deferModal').classList.remove('active'); }
+async function confirmDefer(){
+  const date=getValue('deferDate'), rowNumber=CRM.state.deferRowNumber;
+  if(!date || date < document.getElementById('deferDate').min) return showStatus('Укажи дату не раньше сегодняшней',true);
+  const btn=document.getElementById('deferConfirm');
+  if(btn.disabled)return; btn.disabled=true;
+  try { const r=await apiCallPromise('deferRequest',{rowNumber,date}); closeDeferModal(); showStatus(r.message); loadData(); }
+  catch(e){showStatus('Ошибка: '+e.message,true);} finally{btn.disabled=false;}
+}
+async function resumeDeferred(rowNumber){
+  if(!confirm('Вернуть заявку в работу сейчас?'))return;
+  try{const r=await apiCallPromise('resumeDeferred',{rowNumber});showStatus(r.message);loadData();}catch(e){showStatus('Ошибка: '+e.message,true);}
 }
