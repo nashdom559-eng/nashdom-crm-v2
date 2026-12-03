@@ -21,7 +21,7 @@ app.use(express.json({ limit: '20mb' }));
 app.use(express.urlencoded({ extended: true, limit: '20mb' }));
 app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '1h' }));
 
-const S = { ACCEPTED:'Принято', WAITING:'Ожидает', DONE:'Выполнено', RESIDENT_NEW:'Новая от жителя', REJECTED:'Отклонено', ARCHIVED:'Архив', DELETED:'Удалено' };
+const S = { ACCEPTED:'Принято', WAITING:'Ожидает', DEFERRED:'Отложена', DONE:'Выполнено', RESIDENT_NEW:'Новая от жителя', REJECTED:'Отклонено', ARCHIVED:'Архив', DELETED:'Удалено' };
 const RESIDENT_HOUSES = { f2:'Фонтанная 2', f5:'Фонтанная 5', f8:'Фонтанная 8', karp81:'Карпинского 81', kron31:'Кронштадская 31', kam5:'Каменского 5', shk127:'Шоссе Космонавтов 127', rev38:'Революции 38', rev42:'Революции 42', rev50:'Революции 50', rev52:'Революции 52', ek98:'Екатерининская 98' };
 
 function normalizePhone(phone=''){ let d=String(phone).replace(/\D/g,''); if(d.length===11&&d.startsWith('8'))d='7'+d.slice(1); else if(d.length===10)d='7'+d; return d; }
@@ -41,7 +41,7 @@ async function addTimeline(c,requestId,stage,comment='',operationId='',executor=
 async function findRequest(p,c=pool){ if(p.requestId||p.id) return (await c.query('SELECT * FROM requests WHERE id=$1',[String(p.requestId||p.id)])).rows[0]; if(p.rowNumber) return (await c.query('SELECT * FROM requests WHERE legacy_row_number=$1',[Number(p.rowNumber)])).rows[0]; return null; }
 async function timelineMap(){ const {rows}=await pool.query('SELECT * FROM timeline ORDER BY created_at'); const m={}; for(const r of rows){ (m[r.request_id]??=[]).push({id:r.id,operationId:r.operation_id,date:fmt(r.created_at),rawDate:raw(r.created_at),stage:r.stage,comment:r.comment,executor:r.executor}); } return m; }
 function mapReq(r,m){ return {rowNumber:Number(r.legacy_row_number||0),id:r.id,date:fmt(r.created_at),rawDate:raw(r.created_at),house:r.house,flat:r.flat,name:r.name,phone:r.phone,category:r.category,description:r.description,priority:r.priority,status:r.status,executor:r.executor,planDate:fmt(r.plan_date),rawPlanDate:raw(r.plan_date),doneDate:fmt(r.done_date),rawDoneDate:raw(r.done_date),control:r.control,comment:r.comment,calendarEventId:r.calendar_event_id,source:r.source,photosBefore:r.photos_before||[],photosAfter:r.photos_after||[],isEmergency:r.category==='Аварийная',emergencyTimeline:m[r.id]||[]}; }
-async function getAppData(){ const m=await timelineMap(); const [rq,h,c]=await Promise.all([pool.query('SELECT * FROM requests ORDER BY created_at DESC'),pool.query('SELECT * FROM houses ORDER BY id'),pool.query('SELECT * FROM contacts ORDER BY id')]); const all=rq.rows.map(r=>mapReq(r,m)); const profiles={}; for(const x of h.rows)profiles[x.name]={entrances:x.entrances,itp:x.itp,extras:x.extras||[]}; return {version:'3.0.0',houses:h.rows.map(x=>x.name),houseProfiles:profiles,contacts:c.rows.map(x=>({house:x.house,flat:x.flat,name:x.name,phone:x.phone,role:x.role,note:x.note})),acceptedRequests:all.filter(x=>![S.DONE,S.RESIDENT_NEW,S.REJECTED,S.ARCHIVED,S.DELETED].includes(x.status)),residentRequests:all.filter(x=>x.status===S.RESIDENT_NEW),allRequests:all}; }
+async function getAppData(){ const due=await pool.query("UPDATE requests SET status=$1 WHERE status=$2 AND plan_date <= now() RETURNING id",[S.ACCEPTED,S.DEFERRED]); const m=await timelineMap(); const [rq,h,c]=await Promise.all([pool.query('SELECT * FROM requests ORDER BY created_at DESC'),pool.query('SELECT * FROM houses ORDER BY id'),pool.query('SELECT * FROM contacts ORDER BY id')]); const all=rq.rows.map(r=>mapReq(r,m)); const profiles={}; for(const x of h.rows)profiles[x.name]={entrances:x.entrances,itp:x.itp,extras:x.extras||[]}; return {version:'3.0.0',reactivatedDeferred:due.rows.map(x=>x.id),houses:h.rows.map(x=>x.name),houseProfiles:profiles,contacts:c.rows.map(x=>({house:x.house,flat:x.flat,name:x.name,phone:x.phone,role:x.role,note:x.note})),acceptedRequests:all.filter(x=>![S.DONE,S.RESIDENT_NEW,S.REJECTED,S.ARCHIVED,S.DELETED,S.DEFERRED].includes(x.status)),residentRequests:all.filter(x=>x.status===S.RESIDENT_NEW),allRequests:all}; }
 
 function base64Url(value){ return Buffer.from(value).toString('base64url'); }
 async function getServiceAccountAccessToken(scope,cache){
@@ -133,10 +133,36 @@ async function action(name,p){
   if(!done&&p.planDate){ try{ const eventId=await createOrUpdateCalendarEvent('',id,S.ACCEPTED,p,p.planDate); await pool.query('UPDATE requests SET calendar_event_id=$1 WHERE id=$2',[eventId,id]); }catch(e){console.error('Calendar create error:',e.message||e);} }
   return {ok:true,id,rowNumber:row,message:done?`Запись сохранена № ${id}`:`Заявка принята № ${id}`};
  }
+ if(name==='createCallerDeviceToken'){
+  await callerDevicesReady;
+  const token=crypto.randomBytes(32).toString('hex');
+  await pool.query('INSERT INTO caller_id_devices(token_hash,label) VALUES($1,$2)',[callerHash(token),String(p.label||'Samsung').slice(0,80)]);
+  return {ok:true,token,message:'Ключ устройства создан. Сохрани его: повторно посмотреть нельзя.'};
+ }
+ if(name==='revokeCallerDeviceToken'){
+  await callerDevicesReady;
+  const x=await pool.query('UPDATE caller_id_devices SET revoked_at=now() WHERE token_hash=$1',[callerHash(String(p.token||''))]);
+  return {ok:true,revoked:x.rowCount>0};
+ }
  if(name==='registerPushToken'){ const token=String(p.token||'').trim(); if(!token)throw new Error('Пустой push-токен'); await pool.query(`INSERT INTO push_tokens(token,device_info) VALUES($1,$2) ON CONFLICT(token) DO UPDATE SET device_info=EXCLUDED.device_info,updated_at=now(),active=true`,[token,String(p.deviceInfo||'').slice(0,500)]); return {ok:true,message:'Уведомления включены'}; }
  if(name==='deleteEmergencyEvent'){ const id=String(p.eventId||'').trim(); if(!id)throw new Error('Не указана запись для удаления'); const x=await pool.query('DELETE FROM timeline WHERE id=$1',[id]); if(!x.rowCount)throw new Error('Запись хронологии не найдена'); return {ok:true,message:'Запись хронологии удалена'}; }
  const r=await findRequest(p); if(!r)throw new Error('Заявка не найдена');
  if(name==='closeRequest'){ await safeDeleteCalendarEvent(r.calendar_event_id); await pool.query("UPDATE requests SET status=$1,done_date=now(),comment=$2,calendar_event_id='' WHERE id=$3",[S.DONE,p.comment||'',r.id]); return {ok:true,message:'Заявка выполнена'}; }
+ if(name==='deferRequest'){
+  const date=String(p.date||'');
+  const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Yekaterinburg'}).format(new Date());
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||date<today||!Number.isFinite(Date.parse(date))||new Date(date).toISOString().slice(0,10)!==date)throw new Error('Некорректная дата');
+  if(![S.ACCEPTED,S.WAITING,S.DEFERRED].includes(r.status)||r.category==='Аварийная')throw new Error('Эту заявку нельзя отложить');
+  await pool.query('UPDATE requests SET status=$1,plan_date=$2 WHERE id=$3',[S.DEFERRED,date+'T00:00:00+05:00',r.id]);
+  await addTimeline(pool,r.id,'WORK_LOG','Заявка отложена до '+date);
+  return {ok:true,message:'Заявка отложена до '+date};
+ }
+ if(name==='resumeDeferred'){
+  if(r.status!==S.DEFERRED)throw new Error('Заявка не отложена');
+  await pool.query('UPDATE requests SET status=$1,plan_date=NULL WHERE id=$2',[S.ACCEPTED,r.id]);
+  await addTimeline(pool,r.id,'WORK_LOG','Заявка возвращена в работу');
+  return {ok:true,message:'Заявка возвращена в работу'};
+ }
  if(name==='holdRequest'){
   const parts=[]; if(p.comment)parts.push('Причина: '+p.comment); if(p.action)parts.push('Следующее действие: '+p.action); const comment=parts.join('\n'); let eventId=String(r.calendar_event_id||'');
   if(p.reminder){ try{eventId=await createOrUpdateCalendarEvent(eventId,r.id,S.WAITING,{house:r.house,flat:r.flat,name:r.name,phone:r.phone,description:r.description,comment},p.reminder);}catch(e){console.error('Calendar hold error:',e.message||e);} } else {await safeDeleteCalendarEvent(eventId); eventId='';}
@@ -176,6 +202,30 @@ async function action(name,p){
  if(name==='dispatchRequest'){ if(!String(p.executor||'').trim())throw new Error('Укажите исполнителя'); await pool.query('UPDATE requests SET priority=$1,executor=$2 WHERE id=$3',[p.category||'',p.executor||'',r.id]); await addTimeline(pool,r.id,'Передано исполнителю',[p.category?('Категория: '+p.category):'', 'Исполнитель: '+p.executor].filter(Boolean).join('\n')); return {ok:true,message:'Заявка передана: '+p.executor}; }
  throw new Error('Неизвестное действие API: '+name);
 }
+
+
+const callerDevicesReady=pool.query("CREATE TABLE IF NOT EXISTS caller_id_devices(token_hash text PRIMARY KEY,label text NOT NULL DEFAULT 'Android',created_at timestamptz NOT NULL DEFAULT now(),revoked_at timestamptz)").catch(e=>{console.error('Caller ID devices:',e.message);throw e;});
+function callerHash(token){return crypto.createHash('sha256').update(String(token)).digest('hex');}
+app.post('/api/caller-id/lookup',async(req,res)=>{
+ res.set('Cache-Control','no-store');
+ try{
+  const match=/^Bearer ([a-f0-9]{64})$/i.exec(String(req.headers.authorization||''));
+  if(!match)return res.status(401).json({ok:false,error:'Unauthorized'});
+  await callerDevicesReady;
+  const authorized=await pool.query('SELECT 1 FROM caller_id_devices WHERE token_hash=$1 AND revoked_at IS NULL',[callerHash(match[1])]);
+  if(!authorized.rowCount)return res.status(401).json({ok:false,error:'Unauthorized'});
+  const n=normalizePhone(req.body?.number||'');
+  if(n.length!==11||!n.startsWith('7'))return res.json({ok:true,status:'unknown',matches:[]});
+  const variants=[n,'8'+n.slice(1)];
+  const [rq,ct]=await Promise.all([
+   pool.query("SELECT id,house,flat,name,description,status,plan_date FROM requests WHERE regexp_replace(coalesce(phone,''),'[^0-9]','','g')=ANY($1) ORDER BY created_at DESC LIMIT 8",[variants]),
+   pool.query("SELECT house,flat,name FROM contacts WHERE regexp_replace(coalesce(phone,''),'[^0-9]','','g')=ANY($1) LIMIT 8",[variants])
+  ]);
+  const matches=rq.rows.map(x=>({house:x.house,flat:x.flat,name:x.name,requestId:x.id,description:String(x.description||'').slice(0,160),status:x.status,planDate:x.plan_date?fmt(x.plan_date):''}));
+  for(const x of ct.rows)if(!matches.some(y=>y.house===x.house&&y.flat===x.flat))matches.push({house:x.house,flat:x.flat,name:x.name,requestId:'',description:'',status:'',planDate:''});
+  res.json({ok:true,status:matches.length?'found':'unknown',matches:matches.slice(0,8)});
+ }catch(e){console.error('Caller lookup:',e.message);res.status(503).json({ok:false,error:'Service unavailable'});}
+});
 
 app.get('/health',async(req,res)=>{ try{await pool.query('SELECT 1');res.json({ok:true})}catch(e){res.status(500).json({ok:false,error:e.message})} });
 app.all('/api',async(req,res)=>{ const name=String(req.query.action||req.body?.action||''), callback=String(req.query.callback||req.body?.callback||''), p=parsePayload(req); try{
